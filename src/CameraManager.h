@@ -2,67 +2,90 @@
 
 #include <vector>
 #include <string>
-#include <memory>
+#include <map>
+#include <utility>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wx/wx.h>
 
+// A capture mode reported by the device driver.
+struct VideoMode {
+    int width = 0;
+    int height = 0;
+    int fpsNumerator = 0;
+    int fpsDenominator = 1;
+    GUID subtype = GUID_NULL;
+
+    int Fps() const {
+        return fpsDenominator > 0
+            ? (int)((fpsNumerator + fpsDenominator / 2) / fpsDenominator)
+            : 0;
+    }
+};
+
 struct CameraInfo {
     std::wstring name;
     std::wstring deviceId;
-    std::vector<std::pair<int, int>> resolutions;  // width, height pairs
-    std::vector<int> framerates;
 };
 
 class CameraManager {
 public:
     CameraManager();
     ~CameraManager();
-    
+
     // List all available cameras
     std::vector<CameraInfo> EnumerateCameras();
-    
-    // Initialize and start streaming from first camera
+
+    // Capture modes actually supported by the given device
+    std::vector<VideoMode> GetVideoModes(const std::wstring& deviceId);
+    std::vector<std::pair<int, int>> GetSupportedResolutions(const std::wstring& deviceId);
+    std::vector<int> GetSupportedFramerates(const std::wstring& deviceId, int width, int height);
+
+    // Initialize and start streaming from first camera, using its best mode
     bool InitializeFirstCamera();
-    
-    // Initialize and start streaming from specific camera
+
+    // Initialize and start streaming from specific camera and mode
     bool InitializeCamera(const std::wstring& deviceId, int width, int height, int framerate);
-    
+
     // Stop streaming
     void Stop();
-    
-    // Get current camera info
-    CameraInfo GetCurrentCameraInfo() const;
-    
-    // Update camera settings
-    bool SetResolution(int width, int height);
-    bool SetFramerate(int fps);
-    
-    // Get list of supported resolutions for current camera
-    std::vector<std::pair<int, int>> GetSupportedResolutions();
-    
-    // Get list of supported framerates for current camera
-    std::vector<int> GetSupportedFramerates();
-    
+
+    std::wstring GetCurrentDeviceId() const { return currentDeviceId; }
+    int GetCurrentWidth() const { return currentWidth; }
+    int GetCurrentHeight() const { return currentHeight; }
+    int GetCurrentFramerate() const { return currentFps; }
+
     // Get current frame as wxBitmap for display
     wxBitmap GetCurrentFrame();
-    
+
 private:
-    IMFMediaSource* mediaSource;
-    IMFSourceReader* sourceReader;
-    IMFActivate** devices;
-    UINT32 deviceCount;
-    int currentWidth;
-    int currentHeight;
-    int currentFramerate;
+    IMFMediaSource* mediaSource = nullptr;
+    IMFSourceReader* sourceReader = nullptr;
+
+    std::wstring currentDeviceId;
+    int currentWidth = 0;
+    int currentHeight = 0;
+    int currentStride = 0;
+    int currentFps = 0;
+    GUID currentSubtype = GUID_NULL;
+
     wxBitmap lastFrame;
-    
+
+    std::map<std::wstring, std::vector<VideoMode>> modeCache;
+
     bool InitializeMediaFoundation();
-    CameraInfo GetCameraInfo(IMFActivate* device);
+    IMFSourceReader* CreateReaderForDevice(const std::wstring& deviceId, IMFMediaSource** source);
+    void UpdateCurrentMediaTypeInfo();
+
     bool CaptureFrame();
-    wxBitmap ConvertMediaFoundationToWxBitmap(IMFSample* sample);
-    wxBitmap ConvertRGB32ToWxBitmap(BYTE* data, int width, int height);
-    wxBitmap ConvertNV12ToWxBitmap(BYTE* data, int width, int height);
-    wxBitmap ConvertYUY2ToWxBitmap(BYTE* data, int width, int height);
+    wxBitmap ConvertSampleToWxBitmap(IMFSample* sample);
+    wxBitmap ConvertRGB32ToWxBitmap(const BYTE* data, size_t length, int width, int height, int stride);
+    wxBitmap ConvertRGB24ToWxBitmap(const BYTE* data, size_t length, int width, int height, int stride);
+    wxBitmap ConvertNV12ToWxBitmap(const BYTE* data, size_t length, int width, int height, int stride);
+    wxBitmap ConvertYUY2ToWxBitmap(const BYTE* data, size_t length, int width, int height, int stride);
+    wxBitmap ConvertUYVYToWxBitmap(const BYTE* data, size_t length, int width, int height, int stride);
+    wxBitmap DecodeMJPGToWxBitmap(const BYTE* data, size_t length);
+
+    static int DefaultStride(REFGUID subtype, int width);
 };

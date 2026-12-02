@@ -75,6 +75,7 @@ target_link_libraries(bhr-camera ${wxWidgets_LIBRARIES}
     "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/Mfplat.lib"
     "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/Mfreadwrite.lib"
     "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/mfuuid.lib"
+    windowscodecs
     strmiids
     kernel32 user32 gdi32 gdiplus msimg32 comdlg32 winspool winmm shell32 shlwapi comctl32 ole32 oleaut32 uuid rpcrt4 advapi32 version ws2_32 wininet oleacc uxtheme wsock32)
 
