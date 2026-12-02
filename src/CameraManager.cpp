@@ -1,7 +1,9 @@
 #include "CameraManager.h"
 #include <mfobjects.h>
+#include <mferror.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -15,28 +17,65 @@ bool IsUncompressed(REFGUID subtype) {
            IsEqualGUID(subtype, MFVideoFormat_RGB24);
 }
 
-int ModeScore(IMFMediaType* type, int wantWidth, int wantHeight, int wantFps) {
-    UINT32 w = 0, h = 0;
-    if (FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h)) || w == 0 || h == 0) {
+std::wstring HResultText(HRESULT hr) {
+    wchar_t hex[16] = {};
+    swprintf_s(hex, L"0x%08X", (unsigned)hr);
+
+    std::wstring text(hex);
+    wchar_t* systemText = nullptr;
+    DWORD length = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                      FORMAT_MESSAGE_IGNORE_INSERTS,
+                                  nullptr, (DWORD)hr, 0, (LPWSTR)&systemText, 0, nullptr);
+    if (length > 0 && systemText) {
+        std::wstring message(systemText, length);
+        while (!message.empty() &&
+               (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' ')) {
+            message.pop_back();
+        }
+        if (!message.empty()) {
+            text += L" - " + message;
+        }
+    }
+    if (systemText) {
+        LocalFree(systemText);
+    }
+    return text;
+}
+
+std::wstring DescribeFailure(const wchar_t* action, HRESULT hr) {
+    std::wstring text = action ? action : L"Camera operation";
+    text += L" failed (" + HResultText(hr) + L")";
+
+    if (hr == E_ACCESSDENIED) {
+        text += L". Windows may be blocking camera access for desktop apps - check "
+                L"Settings > Privacy & security > Camera and enable "
+                L"\"Let desktop apps access your camera\".";
+    } else if (hr == HRESULT_FROM_WIN32(ERROR_BUSY) ||
+               hr == HRESULT_FROM_WIN32(ERROR_GEN_FAILURE) ||
+               hr == MF_E_HW_MFT_FAILED_START_STREAMING) {
+        text += L". The camera may be in use by another application.";
+    }
+    return text;
+}
+
+int ModeScore(const VideoMode& mode, int wantWidth, int wantHeight, int wantFps) {
+    if (mode.width <= 0 || mode.height <= 0) {
         return -1;
     }
 
-    UINT32 num = 0, den = 0;
-    MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den);
-    int fps = (den > 0) ? (int)((num + den / 2) / den) : 0;
-
-    GUID subtype = GUID_NULL;
-    type->GetGUID(MF_MT_SUBTYPE, &subtype);
-
+    const int fps = mode.Fps();
     int score = 0;
+
     if (wantWidth > 0 && wantHeight > 0) {
-        if ((int)w == wantWidth && (int)h == wantHeight) {
+        if (mode.width == wantWidth && mode.height == wantHeight) {
             score += 10000;
         } else {
             // Prefer the closest resolution when the exact one is unavailable
-            int diff = std::abs((int)w - wantWidth) + std::abs((int)h - wantHeight);
-            score -= diff;
+            score -= std::abs(mode.width - wantWidth) + std::abs(mode.height - wantHeight);
         }
+    } else {
+        // No explicit request: prefer the largest resolution, as before
+        score += (int)((long long)mode.width * mode.height / 1000);
     }
 
     if (wantFps > 0 && fps > 0) {
@@ -46,17 +85,96 @@ int ModeScore(IMFMediaType* type, int wantWidth, int wantHeight, int wantFps) {
     }
 
     // Uncompressed formats need less CPU than MJPG and give better quality
-    if (IsUncompressed(subtype)) {
+    if (IsUncompressed(mode.subtype)) {
         score += 500;
     }
 
     return score;
 }
 
+void SortModes(std::vector<VideoMode>& modes) {
+    // Largest, fastest modes first
+    std::stable_sort(modes.begin(), modes.end(), [](const VideoMode& a, const VideoMode& b) {
+        long long areaA = (long long)a.width * a.height;
+        long long areaB = (long long)b.width * b.height;
+        if (areaA != areaB) return areaA > areaB;
+        if (a.Fps() != b.Fps()) return a.Fps() > b.Fps();
+        return IsUncompressed(a.subtype) && !IsUncompressed(b.subtype);
+    });
+}
+
+// Opens a capture device by symbolic link. Activating the IMFActivate that
+// MFEnumDeviceSources reported is more reliable than matching the symbolic
+// link string through MFCreateDeviceSource on every driver.
+IMFMediaSource* OpenDeviceSource(const std::wstring& deviceId, HRESULT* result) {
+    *result = E_FAIL;
+
+    IMFAttributes* enumAttributes = nullptr;
+    HRESULT hr = MFCreateAttributes(&enumAttributes, 1);
+    if (FAILED(hr) || !enumAttributes) {
+        if (enumAttributes) enumAttributes->Release();
+        *result = hr;
+        return nullptr;
+    }
+    enumAttributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+
+    IMFActivate** devices = nullptr;
+    UINT32 count = 0;
+    hr = MFEnumDeviceSources(enumAttributes, &devices, &count);
+    enumAttributes->Release();
+
+    IMFMediaSource* source = nullptr;
+    if (SUCCEEDED(hr) && devices) {
+        for (UINT32 i = 0; i < count; ++i) {
+            wchar_t link[1024] = {};
+            UINT32 linkLength = 0;
+            bool matches =
+                SUCCEEDED(devices[i]->GetString(
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    link, 1024, &linkLength)) &&
+                deviceId == link;
+
+            if (matches) {
+                hr = devices[i]->ActivateObject(IID_PPV_ARGS(&source));
+            }
+            devices[i]->Release();
+        }
+        CoTaskMemFree(devices);
+    }
+
+    if (source) {
+        *result = S_OK;
+        return source;
+    }
+
+    // Fallback: let Media Foundation resolve the symbolic link itself
+    IMFAttributes* openAttributes = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&openAttributes, 2)) && openAttributes) {
+        openAttributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        openAttributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                                  deviceId.c_str());
+        HRESULT openHr = MFCreateDeviceSource(openAttributes, &source);
+        openAttributes->Release();
+        if (SUCCEEDED(openHr) && source) {
+            *result = S_OK;
+            return source;
+        }
+        hr = openHr;
+    }
+
+    *result = (hr == S_OK) ? E_FAIL : hr;
+    return nullptr;
+}
+
 }  // namespace
 
 CameraManager::CameraManager() {
-    InitializeMediaFoundation();
+    if (!InitializeMediaFoundation()) {
+        lastError = L"Media Foundation could not be initialized. "
+                    L"The Windows Media Feature Pack may be missing.";
+    }
 }
 
 CameraManager::~CameraManager() {
@@ -96,6 +214,7 @@ std::vector<CameraInfo> CameraManager::EnumerateCameras() {
 
     IMFAttributes* attributes = nullptr;
     if (FAILED(MFCreateAttributes(&attributes, 1)) || !attributes) {
+        lastError = L"Media Foundation could not be initialized.";
         return cameras;
     }
 
@@ -103,6 +222,7 @@ std::vector<CameraInfo> CameraManager::EnumerateCameras() {
                                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
     if (FAILED(hr)) {
         attributes->Release();
+        lastError = DescribeFailure(L"Setting up device enumeration", hr);
         return cameras;
     }
 
@@ -111,7 +231,12 @@ std::vector<CameraInfo> CameraManager::EnumerateCameras() {
     hr = MFEnumDeviceSources(attributes, &ppDevices, &count);
     attributes->Release();
 
-    if (SUCCEEDED(hr) && ppDevices) {
+    if (FAILED(hr)) {
+        lastError = DescribeFailure(L"Enumerating cameras", hr);
+        return cameras;
+    }
+
+    if (ppDevices) {
         for (UINT32 i = 0; i < count; ++i) {
             CameraInfo info;
 
@@ -142,6 +267,12 @@ std::vector<CameraInfo> CameraManager::EnumerateCameras() {
         CoTaskMemFree(ppDevices);
     }
 
+    if (cameras.empty()) {
+        lastError = L"No cameras were detected.";
+    } else {
+        lastError.clear();
+    }
+
     return cameras;
 }
 
@@ -149,68 +280,67 @@ IMFSourceReader* CameraManager::CreateReaderForDevice(const std::wstring& device
                                                       IMFMediaSource** source) {
     *source = nullptr;
     if (deviceId.empty()) {
+        lastError = L"No camera device selected.";
         return nullptr;
     }
 
-    IMFAttributes* attributes = nullptr;
-    if (FAILED(MFCreateAttributes(&attributes, 2)) || !attributes) {
-        return nullptr;
+    // A device that was just released can still be reported as in use for a
+    // short while, so retry the open a couple of times before giving up.
+    const int kOpenAttempts = 3;
+    HRESULT openResult = E_FAIL;
+    for (int attempt = 0; attempt < kOpenAttempts && !*source; ++attempt) {
+        *source = OpenDeviceSource(deviceId, &openResult);
+        if (!*source && attempt + 1 < kOpenAttempts) {
+            Sleep(150);
+        }
     }
 
-    attributes->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-    attributes->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, deviceId.c_str());
-
-    HRESULT hr = MFCreateDeviceSource(attributes, source);
-    attributes->Release();
-
-    if (FAILED(hr) || !*source) {
-        *source = nullptr;
+    if (!*source) {
+        lastError = DescribeFailure(L"Opening the camera", openResult);
         return nullptr;
     }
 
     IMFAttributes* readerAttributes = nullptr;
-    if (FAILED(MFCreateAttributes(&readerAttributes, 2)) || !readerAttributes) {
-        (*source)->Shutdown();
-        (*source)->Release();
-        *source = nullptr;
-        return nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&readerAttributes, 2)) && readerAttributes) {
+        // Lets Media Foundation insert the video processor that converts the
+        // camera's native format (NV12, YUY2, MJPG...) into plain RGB32.
+        readerAttributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+        readerAttributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
     }
 
-    // Lets Media Foundation insert the video processor that converts the
-    // camera's native format (NV12, YUY2, MJPG...) into plain RGB32.
-    readerAttributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-    readerAttributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, FALSE);
-
     IMFSourceReader* reader = nullptr;
-    hr = MFCreateSourceReaderFromMediaSource(*source, readerAttributes, &reader);
-    readerAttributes->Release();
+    HRESULT hr = MFCreateSourceReaderFromMediaSource(*source, readerAttributes, &reader);
+    if (FAILED(hr) || !reader) {
+        // Not every Media Foundation runtime supports advanced video
+        // processing, so retry with a plain reader before giving up.
+        if (reader) {
+            reader->Release();
+            reader = nullptr;
+        }
+        hr = MFCreateSourceReaderFromMediaSource(*source, nullptr, &reader);
+    }
+    if (readerAttributes) {
+        readerAttributes->Release();
+    }
 
     if (FAILED(hr) || !reader) {
         (*source)->Shutdown();
         (*source)->Release();
         *source = nullptr;
+        lastError = DescribeFailure(L"Starting the camera reader", hr);
         return nullptr;
     }
 
     return reader;
 }
 
-std::vector<VideoMode> CameraManager::GetVideoModes(const std::wstring& deviceId) {
-    auto cached = modeCache.find(deviceId);
-    if (cached != modeCache.end()) {
-        return cached->second;
-    }
-
-    std::vector<VideoMode> modes;
-
-    IMFMediaSource* source = nullptr;
-    IMFSourceReader* reader = CreateReaderForDevice(deviceId, &source);
+std::vector<CameraManager::NativeMode> CameraManager::ReadNativeModes(IMFSourceReader* reader) {
+    std::vector<NativeMode> modes;
     if (!reader) {
         return modes;
     }
 
-    DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+    const DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
     for (DWORD index = 0; index < 256; ++index) {
         IMFMediaType* type = nullptr;
         HRESULT hr = reader->GetNativeMediaType(stream, index, &type);
@@ -221,7 +351,6 @@ std::vector<VideoMode> CameraManager::GetVideoModes(const std::wstring& deviceId
 
         UINT32 w = 0, h = 0;
         GUID subtype = GUID_NULL;
-        UINT32 num = 0, den = 0;
 
         bool valid = SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h)) &&
                      w > 0 && h > 0 &&
@@ -229,46 +358,92 @@ std::vector<VideoMode> CameraManager::GetVideoModes(const std::wstring& deviceId
                      !IsEqualGUID(subtype, MFVideoFormat_H264);
 
         if (valid) {
+            UINT32 num = 0, den = 0;
             MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den);
 
-            VideoMode mode;
-            mode.width = (int)w;
-            mode.height = (int)h;
-            mode.fpsNumerator = (int)num;
-            mode.fpsDenominator = (den > 0) ? (int)den : 1;
-            mode.subtype = subtype;
+            NativeMode native;
+            native.index = index;
+            native.mode.width = (int)w;
+            native.mode.height = (int)h;
+            native.mode.fpsNumerator = (int)num;
+            native.mode.fpsDenominator = (den > 0) ? (int)den : 1;
+            native.mode.subtype = subtype;
 
             bool duplicate = false;
             for (const auto& existing : modes) {
-                if (existing.width == mode.width && existing.height == mode.height &&
-                    existing.fpsNumerator == mode.fpsNumerator &&
-                    existing.fpsDenominator == mode.fpsDenominator &&
-                    IsEqualGUID(existing.subtype, mode.subtype)) {
+                if (existing.mode.width == native.mode.width &&
+                    existing.mode.height == native.mode.height &&
+                    existing.mode.fpsNumerator == native.mode.fpsNumerator &&
+                    existing.mode.fpsDenominator == native.mode.fpsDenominator &&
+                    IsEqualGUID(existing.mode.subtype, native.mode.subtype)) {
                     duplicate = true;
                     break;
                 }
             }
             if (!duplicate) {
-                modes.push_back(mode);
+                modes.push_back(native);
             }
         }
 
         type->Release();
     }
 
-    reader->Release();
-    source->Shutdown();
-    source->Release();
+    return modes;
+}
 
-    // Largest, fastest modes first
-    std::stable_sort(modes.begin(), modes.end(), [](const VideoMode& a, const VideoMode& b) {
-        long long areaA = (long long)a.width * a.height;
-        long long areaB = (long long)b.width * b.height;
-        if (areaA != areaB) return areaA > areaB;
-        if (a.Fps() != b.Fps()) return a.Fps() > b.Fps();
-        return IsUncompressed(a.subtype) && !IsUncompressed(b.subtype);
-    });
+std::vector<VideoMode> CameraManager::GetVideoModes(const std::wstring& deviceId) {
+    auto cached = modeCache.find(deviceId);
+    if (cached != modeCache.end()) {
+        return cached->second;
+    }
 
+    if (deviceId.empty()) {
+        return {};
+    }
+
+    std::vector<VideoMode> modes;
+
+    if (sourceReader && deviceId == currentDeviceId) {
+        // The device is already open for streaming. Opening a second source
+        // reader for the same camera fails on most drivers, so reuse this one.
+        for (const auto& native : ReadNativeModes(sourceReader)) {
+            modes.push_back(native.mode);
+        }
+    } else {
+        // Some drivers refuse to open a second camera while one is streaming,
+        // so pause the active camera while querying a different device.
+        const bool resume = sourceReader != nullptr;
+        const std::wstring resumeDeviceId = currentDeviceId;
+        const int resumeWidth = currentWidth;
+        const int resumeHeight = currentHeight;
+        const int resumeFps = currentFps;
+
+        if (resume) {
+            Stop();
+        }
+
+        IMFMediaSource* source = nullptr;
+        IMFSourceReader* reader = CreateReaderForDevice(deviceId, &source);
+        if (reader) {
+            for (const auto& native : ReadNativeModes(reader)) {
+                modes.push_back(native.mode);
+            }
+            reader->Release();
+            source->Shutdown();
+            source->Release();
+        }
+
+        if (resume) {
+            InitializeCamera(resumeDeviceId, resumeWidth, resumeHeight, resumeFps);
+        }
+    }
+
+    if (modes.empty()) {
+        // Do not cache failures; the camera may just be temporarily busy
+        return modes;
+    }
+
+    SortModes(modes);
     modeCache[deviceId] = modes;
     return modes;
 }
@@ -306,14 +481,19 @@ bool CameraManager::InitializeFirstCamera() {
         return false;
     }
 
-    const std::wstring& deviceId = cameras[0].deviceId;
-    auto modes = GetVideoModes(deviceId);
-    if (modes.empty()) {
-        return InitializeCamera(deviceId, 0, 0, 0);
+    // Fall back to the next camera if the first one cannot be opened
+    std::wstring firstFailure;
+    for (const auto& camera : cameras) {
+        if (InitializeCamera(camera.deviceId, 0, 0, 0)) {
+            return true;
+        }
+        if (firstFailure.empty()) {
+            firstFailure = lastError;
+        }
     }
 
-    const VideoMode& best = modes.front();  // sorted: largest area, fastest first
-    return InitializeCamera(deviceId, best.width, best.height, best.Fps());
+    lastError = firstFailure;
+    return false;
 }
 
 bool CameraManager::InitializeCamera(const std::wstring& deviceId, int width, int height,
@@ -326,43 +506,45 @@ bool CameraManager::InitializeCamera(const std::wstring& deviceId, int width, in
         return false;
     }
 
-    DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+    const DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
 
-    // Pick the native media type closest to the requested mode
-    IMFMediaType* bestType = nullptr;
-    int bestScore = -1000000;
-    for (DWORD index = 0; index < 256; ++index) {
-        IMFMediaType* type = nullptr;
-        HRESULT hr = reader->GetNativeMediaType(stream, index, &type);
-        if (FAILED(hr) || !type) {
-            if (type) type->Release();
-            break;
-        }
-
-        int score = ModeScore(type, width, height, framerate);
-        if (score > bestScore) {
-            bestScore = score;
-            if (bestType) bestType->Release();
-            bestType = type;
-        } else {
-            type->Release();
-        }
-    }
-
-    if (!bestType || bestScore < 0) {
-        if (bestType) bestType->Release();
+    // Pick the native media type closest to the requested mode from the same
+    // reader we will stream with, so the device is only opened once.
+    std::vector<NativeMode> natives = ReadNativeModes(reader);
+    if (natives.empty()) {
+        lastError = L"The camera did not report any usable video modes.";
         reader->Release();
         source->Shutdown();
         source->Release();
         return false;
     }
 
-    UINT32 nativeWidth = 0, nativeHeight = 0;
-    MFGetAttributeSize(bestType, MF_MT_FRAME_SIZE, &nativeWidth, &nativeHeight);
+    size_t bestIndex = 0;
+    int bestScore = -1000000;
+    for (size_t i = 0; i < natives.size(); ++i) {
+        int score = ModeScore(natives[i].mode, width, height, framerate);
+        if (score > bestScore) {
+            bestScore = score;
+            bestIndex = i;
+        }
+    }
 
-    HRESULT hr = reader->SetCurrentMediaType(stream, nullptr, bestType);
+    const VideoMode& chosen = natives[bestIndex].mode;
+
+    IMFMediaType* nativeType = nullptr;
+    HRESULT hr = reader->GetNativeMediaType(stream, natives[bestIndex].index, &nativeType);
+    if (FAILED(hr) || !nativeType) {
+        lastError = DescribeFailure(L"Reading the camera mode", hr);
+        reader->Release();
+        source->Shutdown();
+        source->Release();
+        return false;
+    }
+
+    hr = reader->SetCurrentMediaType(stream, nullptr, nativeType);
     if (FAILED(hr)) {
-        bestType->Release();
+        lastError = DescribeFailure(L"Selecting the camera mode", hr);
+        nativeType->Release();
         reader->Release();
         source->Shutdown();
         source->Release();
@@ -374,24 +556,29 @@ bool CameraManager::InitializeCamera(const std::wstring& deviceId, int width, in
     if (SUCCEEDED(MFCreateMediaType(&outputType)) && outputType) {
         outputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        MFSetAttributeSize(outputType, MF_MT_FRAME_SIZE, nativeWidth, nativeHeight);
+        MFSetAttributeSize(outputType, MF_MT_FRAME_SIZE, (UINT32)chosen.width, (UINT32)chosen.height);
 
         if (FAILED(reader->SetCurrentMediaType(stream, nullptr, outputType))) {
             // No converter available - capture the native type instead
-            reader->SetCurrentMediaType(stream, nullptr, bestType);
+            reader->SetCurrentMediaType(stream, nullptr, nativeType);
         }
         outputType->Release();
     }
 
-    bestType->Release();
+    nativeType->Release();
 
     sourceReader = reader;
     mediaSource = source;
     currentDeviceId = deviceId;
-    currentFps = framerate;
+    currentFps = chosen.Fps();
 
     UpdateCurrentMediaTypeInfo();
-    return currentWidth > 0 && currentHeight > 0;
+    if (currentWidth <= 0 || currentHeight <= 0) {
+        lastError = L"The camera did not report a frame size.";
+        Stop();
+        return false;
+    }
+    return true;
 }
 
 void CameraManager::UpdateCurrentMediaTypeInfo() {
@@ -417,6 +604,11 @@ void CameraManager::UpdateCurrentMediaTypeInfo() {
     }
 
     type->GetGUID(MF_MT_SUBTYPE, &currentSubtype);
+
+    UINT32 num = 0, den = 0;
+    if (SUCCEEDED(MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &num, &den)) && num > 0 && den > 0) {
+        currentFps = (int)((num + den / 2) / den);
+    }
 
     UINT32 stride = 0;
     if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) {

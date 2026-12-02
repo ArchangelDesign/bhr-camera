@@ -22,6 +22,12 @@ A lightweight camera streaming application built with C++ and wxWidgets for Wind
 - Manages media source and source reader instances
 - Methods for switching cameras, changing resolution/framerate
 - Handles graceful shutdown and cleanup
+- Keep only one source reader open per device: many drivers refuse a second
+  open of a camera that is already streaming, so mode queries for the active
+  camera reuse its live reader and queries for another camera pause the stream
+  and resume it afterwards
+- Reports the last failure (HRESULT plus a hint for access-denied or
+  device-in-use errors) through `GetLastError()`
 
 ### 3. SettingsDialog (src/SettingsDialog.h/cpp)
 **Purpose**: Settings panel accessed via double-click

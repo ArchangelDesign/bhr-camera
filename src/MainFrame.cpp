@@ -42,7 +42,11 @@ MainFrame::MainFrame(wxWindow* parent)
     
     // Start streaming from first camera
     if (!cameraManager->InitializeFirstCamera()) {
-        wxLogError("Failed to initialize camera");
+        wxString detail = cameraManager->GetLastError();
+        if (detail.empty()) {
+            detail = "No camera could be opened.";
+        }
+        wxLogError("Failed to initialize camera: %s", detail);
     }
     
     // Set initial panel size and position to match frame client area

@@ -48,61 +48,20 @@ if errorlevel 1 (
     echo     ✓ CMake found: !CMAKE_FOUND!
 )
 
-REM Check for Visual Studio Build Tools
-echo   • Checking for Visual Studio...
-set "VS_FOUND=0"
-where cl.exe >nul 2>&1
-if errorlevel 1 (
-    REM cl.exe not in PATH, try to find Visual Studio installation
-    if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Community\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Professional\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Enterprise\VC\Tools\MSVC" (
-        set "VS_FOUND=1"
-        echo     ✓ Visual Studio found
-    )
-    
-    if !VS_FOUND! equ 0 (
-        echo     ✗ Visual Studio/Build Tools not found
-        echo.
-        echo     Install from: https://visualstudio.microsoft.com/
-        echo     Make sure to select "Desktop development with C++"
-        echo.
-        pause
-        exit /b 1
-    )
-    
-    REM Detect Visual Studio version for CMake generator
-    REM Note: VS 2024 (version 18) works with Visual Studio 17 2022 generator
-    if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Community\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Professional\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    ) else if exist "C:\Program Files\Microsoft Visual Studio\17\Enterprise\VC\Tools\MSVC" (
-        set "CMAKE_GENERATOR=NMake Makefiles"
-    )
-) else (
-    echo     ✓ Visual Studio Build Tools found in PATH
+REM Check for a complete Visual Studio C++ toolset (cl.exe + nmake.exe + headers)
+echo   • Checking for Visual Studio C++ toolset...
+call :find_vs_env
+if not defined VS_VCVARS (
+    echo     ✗ No complete Visual Studio C++ toolset found
+    echo.
+    echo     Install from: https://visualstudio.microsoft.com/
+    echo     Make sure to select "Desktop development with C++"
+    echo.
+    pause
+    exit /b 1
 )
-
+echo     ✓ Build environment: !VS_VCVARS!
+echo.
 REM Check for wxWidgets and its libraries
 echo   • Checking for wxWidgets...
 set "WXWIDGETS_BUILT=0"
@@ -163,33 +122,15 @@ REM ============================================================================
 REM CONFIGURE WITH CMAKE
 REM ============================================================================
 
-REM Set up Visual Studio x64 build environment (required for cl.exe and x64 compilation)
-echo [3/4] Setting up build environment...
-set "VS_DEVENV_FOUND=0"
-
-if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" >nul 2>&1
-    echo   ✓ Visual Studio 2024 Community x64 environment ready
-    set "VS_DEVENV_FOUND=1"
-) else if exist "C:\Program Files\Microsoft Visual Studio\17\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\17\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" >nul 2>&1
-    echo   ✓ Visual Studio 2022 Community x64 environment ready
-    set "VS_DEVENV_FOUND=1"
-) else if exist "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvarsx86_amd64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvarsx86_amd64.bat" >nul 2>&1
-    echo   ✓ Visual Studio 2024 Professional x64 environment ready
-    set "VS_DEVENV_FOUND=1"
-) else if exist "C:\Program Files\Microsoft Visual Studio\17\Professional\VC\Auxiliary\Build\vcvarsx86_amd64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\17\Professional\VC\Auxiliary\Build\vcvarsx86_amd64.bat" >nul 2>&1
-    echo   ✓ Visual Studio 2022 Professional x64 environment ready
-    set "VS_DEVENV_FOUND=1"
+echo [3/4] Verifying build environment...
+call :find_vs_env
+if not defined VS_VCVARS (
+    echo   ✗ Could not set up the C++ build environment
+    echo.
+    pause
+    exit /b 1
 )
-
-if !VS_DEVENV_FOUND! equ 0 (
-    echo   ⚠ Could not set up Visual Studio environment
-    echo   This may cause build failures
-)
-
+echo   ✓ Using: !VS_VCVARS!
 echo.
 echo [4/4] Configuring with CMake...
 echo.
@@ -283,6 +224,34 @@ REM ============================================================================
 REM SUBROUTINES
 REM ============================================================================
 
+:find_vs_env
+REM Locate a Visual Studio installation with a complete C++ toolset
+REM (headers, libs and nmake). Broken or partial installs are skipped.
+set "VS_VCVARS="
+for %%R in (
+    "C:\Program Files\Microsoft Visual Studio\18\Community"
+    "C:\Program Files\Microsoft Visual Studio\18\Professional"
+    "C:\Program Files\Microsoft Visual Studio\18\Enterprise"
+    "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools"
+    "C:\Program Files\Microsoft Visual Studio\17\Community"
+    "C:\Program Files\Microsoft Visual Studio\17\Professional"
+    "C:\Program Files\Microsoft Visual Studio\17\Enterprise"
+    "C:\Program Files (x86)\Microsoft Visual Studio\17\BuildTools"
+) do (
+    if not defined VS_VCVARS (
+        if exist "%%~R\VC\Auxiliary\Build\vcvars64.bat" (
+            set "POSSIBLE_VCVARS=%%~R\VC\Auxiliary\Build\vcvars64.bat"
+            call "%%~R\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+            where cl.exe >nul 2>&1
+            if not errorlevel 1 (
+                where nmake.exe >nul 2>&1
+                if not errorlevel 1 set "VS_VCVARS=!POSSIBLE_VCVARS!"
+            )
+        )
+    )
+)
+exit /b 0
+
 :setup_wxwidgets
 REM Download, extract, and build wxWidgets
 echo.
@@ -355,17 +324,17 @@ REM Save current directory
 set "PROJECT_DIR=%CD%"
 
 REM Set up Visual Studio build environment for nmake (x64)
-if exist "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat" -arch=x64 >nul 2>&1
-) else if exist "C:\Program Files\Microsoft Visual Studio\17\Community\Common7\Tools\VsDevCmd.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\17\Community\Common7\Tools\VsDevCmd.bat" -arch=x64 >nul 2>&1
+if defined VS_VCVARS (
+    call "!VS_VCVARS!" >nul 2>&1
+) else (
+    call :find_vs_env
 )
-
-REM Also call the x64 vcvars to ensure proper environment
-if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" >nul 2>&1
+if not defined VS_VCVARS (
+    echo.
+    echo   ✗ No complete Visual Studio C++ toolset found
+    cd /d "!PROJECT_DIR!"
+    exit /b 1
 )
-
 REM Build wxWidgets using nmake (normal multi-library build for 64-bit)
 cd /d "C:\wxWidgets\build\msw"
 nmake -f makefile.vc BUILD=release TARGET_CPU=X64
@@ -376,7 +345,7 @@ if errorlevel 1 (
     echo.
     echo   To try building wxWidgets manually, run:
     echo   ────────────────────────────────────────────────────────────────
-    echo   call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsx86_amd64.bat" ^&^& cd /d C:\wxWidgets\build\msw ^&^& nmake -f makefile.vc BUILD=release TARGET_CPU=X64
+    echo   call "!VS_VCVARS!" ^&^& cd /d C:\wxWidgets\build\msw ^&^& nmake -f makefile.vc BUILD=release TARGET_CPU=X64
     echo   ────────────────────────────────────────────────────────────────
     echo.
     cd /d "!PROJECT_DIR!"

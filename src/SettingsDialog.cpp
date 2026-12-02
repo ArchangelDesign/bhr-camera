@@ -120,6 +120,12 @@ void SettingsDialog::PopulateResolutions() {
     }
 
     resolutions = cameraManager->GetSupportedResolutions(deviceId);
+    if (resolutions.empty()) {
+        resolutionChoice->Append("No modes reported by camera");
+        resolutionChoice->SetSelection(0);
+        return;
+    }
+
     for (size_t i = 0; i < resolutions.size(); ++i) {
         resolutionChoice->Append(wxString::Format("%d x %d", resolutions[i].first,
                                                   resolutions[i].second));
@@ -153,6 +159,12 @@ void SettingsDialog::PopulateFramerates() {
     }
 
     framerates = cameraManager->GetSupportedFramerates(deviceId, width, height);
+    if (framerates.empty()) {
+        framerateChoice->Append("No framerates reported");
+        framerateChoice->SetSelection(0);
+        return;
+    }
+
     for (int fps : framerates) {
         framerateChoice->Append(wxString::Format("%d fps", fps));
     }

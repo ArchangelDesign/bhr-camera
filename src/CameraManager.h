@@ -56,10 +56,19 @@ public:
     int GetCurrentHeight() const { return currentHeight; }
     int GetCurrentFramerate() const { return currentFps; }
 
+    // Reason for the most recent initialization/enumeration failure
+    const std::wstring& GetLastError() const { return lastError; }
+
     // Get current frame as wxBitmap for display
     wxBitmap GetCurrentFrame();
 
 private:
+    // A native media type together with the index it was reported at
+    struct NativeMode {
+        DWORD index = 0;
+        VideoMode mode;
+    };
+
     IMFMediaSource* mediaSource = nullptr;
     IMFSourceReader* sourceReader = nullptr;
 
@@ -73,9 +82,11 @@ private:
     wxBitmap lastFrame;
 
     std::map<std::wstring, std::vector<VideoMode>> modeCache;
+    std::wstring lastError;
 
     bool InitializeMediaFoundation();
     IMFSourceReader* CreateReaderForDevice(const std::wstring& deviceId, IMFMediaSource** source);
+    std::vector<NativeMode> ReadNativeModes(IMFSourceReader* reader);
     void UpdateCurrentMediaTypeInfo();
 
     bool CaptureFrame();
